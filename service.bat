@@ -107,16 +107,16 @@ echo      5. IPSet Filter           [!IPsetStatus!]
 echo      6. Auto-Update Check      [!CheckUpdatesStatus!]
 echo      7. YouTube WS             [!YoutubeWSMode!]
 echo      8. Replace Active Fakes
-echo     14. Network Interfaces
+echo      9. Network Interfaces
 echo.
 echo   :: UPDATES
-echo      9. Update IPSet List
-echo      10. Update Hosts File
-echo      11. Check for Updates
+echo     10. Update IPSet List
+echo     11. Update Hosts File
+echo     12. Check for Updates
 echo.
 echo   :: TOOLS
-echo      12. Run Diagnostics
-echo      13. Run Tests
+echo     13. Run Diagnostics
+echo     14. Run Tests
 echo.
 echo   ----------------------------------------
 echo      0. Exit
@@ -132,12 +132,12 @@ if "%menu_choice%"=="5" goto ipset_switch
 if "%menu_choice%"=="6" goto check_updates_switch
 if "%menu_choice%"=="7" goto youtube_ws_switch
 if "%menu_choice%"=="8" goto replace_active_fakes
-if "%menu_choice%"=="14" goto network_interfaces
-if "%menu_choice%"=="9" goto ipset_update
-if "%menu_choice%"=="10" goto hosts_update
-if "%menu_choice%"=="11" goto service_check_updates
-if "%menu_choice%"=="12" goto service_diagnostics
-if "%menu_choice%"=="13" goto run_tests
+if "%menu_choice%"=="9" goto network_interfaces
+if "%menu_choice%"=="10" goto ipset_update
+if "%menu_choice%"=="11" goto hosts_update
+if "%menu_choice%"=="12" goto service_check_updates
+if "%menu_choice%"=="13" goto service_diagnostics
+if "%menu_choice%"=="14" goto run_tests
 if "%menu_choice%"=="0" exit /b
 goto menu
 
