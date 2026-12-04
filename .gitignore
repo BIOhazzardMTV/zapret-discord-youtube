@@ -2,16 +2,12 @@
 /utils/game_filter.enabled
 /utils/game_filter.enabled.lock
 /utils/game_filter.enabled.*.tmp
-/lists/ipset-all.txt.*.tmp
+/lists/
 /utils/network_interfaces.json
 /utils/network_interfaces.json.*.tmp
 /ipset_switched.flag*
-/lists/ipset-all.test-backup.txt*
 /utils/youtube_ws.enabled
 /utils/youtube_ws.enabled.*.tmp
-/lists/ipset-exclude-user.txt
-/lists/list-general-user.txt
-/lists/list-exclude-user.txt
 
 .vscode/
 /build/
