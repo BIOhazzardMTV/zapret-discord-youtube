@@ -69,12 +69,12 @@ internal static class InterfaceBindingTests
         TestSelection();
         TestWatcher(args[0], false);
         TestWatcher(args[0], true);
-        TestLiveSettings(args[0], false);
-        TestLiveSettings(args[0], true);
+        TestLiveSettings(args[0], args[1], false);
+        TestLiveSettings(args[0], args[1], true);
         return 0;
     }
 
-    private static void TestLiveSettings(string engine, bool service)
+    private static void TestLiveSettings(string engine, string serviceScript, bool service)
     {
         var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "zapret live " + Guid.NewGuid())).FullName;
         var bin = Directory.CreateDirectory(Path.Combine(dir, "bin")).FullName;
@@ -84,12 +84,15 @@ internal static class InterfaceBindingTests
         string fake = Path.Combine(bin, "ACTIVE_DISCORD_UDP.bin");
         File.WriteAllText(fake, "first");
         string game = Path.Combine(utils, "game_filter.enabled");
+        string youtube = Path.Combine(utils, "youtube_ws.enabled");
+        if (!service) File.Copy(serviceScript, Path.Combine(dir, "service.bat"));
         using (var stop = new ManualResetEvent(false))
         using (var settings = new InterfaceSettings(Path.Combine(utils, "interfaces.json"), () => new Adapter[0]))
         {
             string args = "\"--comment=original strategy\" \"--fixture=" + dir +
                 "\" --lua-desync=fake:blob=ACTIVE_DISCORD --wf-tcp-out=443," +
                 (service ? "12" : "ZAPRET_GAME_TCP") + " --wf-udp-out=443," + (service ? "12" : "ZAPRET_GAME_UDP");
+            if (!service) args += " ZAPRET_YOUTUBE_WS_OPTIONS ZAPRET_YOUTUBE_WS_PROFILE";
             Exception failure = null;
             var watcher = new Thread(() =>
             {
@@ -100,6 +103,12 @@ internal static class InterfaceBindingTests
             try
             {
                 int first = WaitForWorker(dir, 0);
+                if (!service)
+                {
+                    string[] initial = File.ReadAllLines(Path.Combine(dir, "0-" + first + ".log"));
+                    Expect(initial.Contains("--name=GooglevideoWS") && initial.Contains("--lua-init=@..\\lua\\wssize-retry.lua"),
+                        "A running standalone strategy must start with the default YouTube WS profile");
+                }
                 var stamp = File.GetLastWriteTimeUtc(fake);
                 string replacement = fake + ".tmp";
                 File.WriteAllText(replacement, "other");
@@ -118,6 +127,13 @@ internal static class InterfaceBindingTests
                     Expect(!IsRunning(reloaded), "Stop the worker using the previous Game Filter ports");
                     Expect(arguments.Contains("--wf-tcp-out=443,4500-4501") && arguments.Contains("--wf-udp-out=443,6500-6501"),
                         "Apply the new TCP and UDP ranges to the running strategy");
+
+                    File.WriteAllText(youtube, "mode=disabled");
+                    int disabled = WaitForWorker(dir, 0, updated);
+                    arguments = File.ReadAllLines(Path.Combine(dir, "0-" + disabled + ".log"));
+                    Expect(!IsRunning(updated) && !arguments.Contains("--name=GooglevideoWS") &&
+                        !arguments.Contains("--lua-init=@..\\lua\\wssize-retry.lua") && arguments.Contains("--wf-tcp-out=443,4500-4501"),
+                        "Disable YouTube WS in the running strategy while keeping the active Game Filter");
                 }
             }
             finally
@@ -125,6 +141,7 @@ internal static class InterfaceBindingTests
                 stop.Set();
                 watcher.Join();
                 File.Delete(game);
+                File.Delete(youtube);
                 File.Delete(fake);
                 File.Delete(worker);
                 foreach (string file in Directory.GetFiles(dir)) File.Delete(file);

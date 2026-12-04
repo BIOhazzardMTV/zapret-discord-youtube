@@ -1,4 +1,4 @@
-param([Parameter(Mandatory = $true)][ValidateSet('UpdateHosts', 'ReplaceActiveFile', 'SwitchIpset', 'UpdateIpset', 'SaveGameFilter')][string]$Action)
+param([Parameter(Mandatory = $true)][ValidateSet('UpdateHosts', 'ReplaceActiveFile', 'SwitchIpset', 'UpdateIpset', 'SaveGameFilter', 'SaveYoutubeWS')][string]$Action)
 
 $ErrorActionPreference = 'Stop'
 
@@ -92,7 +92,40 @@ function Test-IpsetDownload($Path) {
     if (-not $count) { throw 'The downloaded IPSet list is empty.' }
 }
 
-function Get-GameServiceArguments($Root, $Profile) {
+function Get-IpsetDownload($Staged) {
+    $raw = 'https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/.service/ipset-service.txt'
+    $api = 'https://api.github.com/repos/Flowseal/zapret-discord-youtube/contents/.service/ipset-service.txt?ref=main'
+    $mediaType = 'application/vnd.github.raw+json'
+    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+    $useCurl = Test-Path -LiteralPath $curl
+    if ($useCurl) {
+        $tlsOption = if ((& $curl --version) -match 'libcurl/7') { '--ssl-no-revoke' } else { '--ssl-revoke-best-effort' }
+        $curlOptions = @($tlsOption, '-L', '-f', '--max-time', '30', '-o', $Staged)
+    }
+
+    foreach ($url in $raw, $api) {
+        try {
+            if ($useCurl) {
+                $headers = @()
+                if ($url -eq $api) { $headers = @('-H', "Accept: $mediaType") }
+                & $curl @curlOptions @headers $url
+                if ($LASTEXITCODE -ne 0) { throw "IPSet download failed (curl exit code $LASTEXITCODE)." }
+            } else {
+                $headers = @{}
+                if ($url -eq $api) { $headers.Accept = $mediaType }
+                Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -Uri $url -Headers $headers -OutFile $Staged
+            }
+            Test-IpsetDownload $Staged
+            return
+        } catch {
+            if ($url -eq $api) { throw }
+            Write-Warning "IPSet direct download failed. Retrying via the GitHub API. $_"
+            [IO.File]::Delete($Staged)
+        }
+    }
+}
+
+function Get-StrategyServiceArguments($Root, $Profile) {
     $file = "$Profile.bat"
     if (-not $Profile -or $file.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $file -match '[%!]') {
         throw 'The installed zapret strategy name is invalid.'
@@ -120,15 +153,15 @@ function Get-GameServiceArguments($Root, $Profile) {
     }
 }
 
-function Set-GameServicePath($Service, $Path) {
+function Set-StrategyServicePath($Service, $Path) {
     $result = Invoke-CimMethod -InputObject $Service -MethodName Change -Arguments @{ PathName = $Path }
     if ($result.ReturnValue -ne 0) { throw "Could not update the zapret service (Windows error $($result.ReturnValue))." }
 }
 
-function Update-GameService($Root) {
+function Update-StrategyService($Root) {
     $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\zapret'
     if (-not (Test-Path -LiteralPath $key)) {
-        Write-Host 'Game Filter settings saved. Running standalone strategies reload them automatically.'
+        Write-Host 'Settings saved. Running standalone strategies reload them automatically.'
         return
     }
 
@@ -143,7 +176,7 @@ function Update-GameService($Root) {
     }
 
     $profile = Get-ItemProperty -LiteralPath $key -Name 'zapret-discord-youtube'
-    $arguments = Get-GameServiceArguments $Root $profile.'zapret-discord-youtube'
+    $arguments = Get-StrategyServiceArguments $Root $profile.'zapret-discord-youtube'
     $newPath = '"{0}" --zapret-service {1}' -f $engine, $arguments
     if ($service.PathName -ceq $newPath) {
         Write-Host 'The zapret service already has these settings.'
@@ -156,20 +189,20 @@ function Update-GameService($Root) {
     if ($wasRunning) { Stop-Service -InputObject $controller }
     $changed = $false
     try {
-        Set-GameServicePath $service $newPath
+        Set-StrategyServicePath $service $newPath
         $changed = $true
         if ($wasRunning) { Start-Service -InputObject $controller }
     } catch {
         $failure = $_
         try {
-            if ($changed) { Set-GameServicePath $service $service.PathName }
+            if ($changed) { Set-StrategyServicePath $service $service.PathName }
             if ($wasRunning) { Start-Service -InputObject $controller }
         } catch {
-            throw "Could not apply Game Filter or restore the previous service configuration. Update: $failure. Restore: $_"
+            throw "Could not apply strategy settings or restore the previous service configuration. Update: $failure. Restore: $_"
         }
-        throw "Could not apply Game Filter to the service. Its previous configuration was restored. $failure"
+        throw "Could not apply strategy settings to the service. Its previous configuration was restored. $failure"
     }
-    Write-Host 'Game Filter settings applied to the zapret service.'
+    Write-Host 'Settings applied to the zapret service.'
 }
 
 if ($Action -eq 'ReplaceActiveFile') {
@@ -177,19 +210,27 @@ if ($Action -eq 'ReplaceActiveFile') {
     exit 0
 }
 
-if ($Action -eq 'SaveGameFilter') {
-    $settings = Join-Path $PSScriptRoot 'game_filter.enabled'
-    $lock = [IO.File]::Open("$settings.lock", 'OpenOrCreate', 'ReadWrite', 'None')
+if ($Action -in 'SaveGameFilter', 'SaveYoutubeWS') {
+    if ($Action -eq 'SaveGameFilter') {
+        $settings = Join-Path $PSScriptRoot 'game_filter.enabled'
+        $lines = @("mode=$env:GameFilterMode", "tcp=$env:GameFilterTCPRange", "udp=$env:GameFilterUDPRange")
+    } else {
+        if ($env:YoutubeWSMode -notin 'disabled', 'ws-fake', 'ws-disorder', 'ws-disorder2') {
+            throw 'Invalid YouTube WS mode.'
+        }
+        $settings = Join-Path $PSScriptRoot 'youtube_ws.enabled'
+        $lines = @("mode=$env:YoutubeWSMode")
+    }
+    # Both settings can change the same installed service.
+    $lock = [IO.File]::Open((Join-Path $PSScriptRoot 'game_filter.enabled.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
     $staged = $settings + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
     try {
-        [IO.File]::WriteAllLines($staged, [string[]]@(
-            "mode=$env:GameFilterMode", "tcp=$env:GameFilterTCPRange", "udp=$env:GameFilterUDPRange"
-        ))
+        [IO.File]::WriteAllLines($staged, [string[]]$lines)
         Install-StagedFile $staged $settings
         try {
-            Update-GameService (Split-Path -Parent $PSScriptRoot)
+            Update-StrategyService (Split-Path -Parent $PSScriptRoot)
         } catch {
-            throw "Game Filter settings were saved. Service update failed. $_"
+            throw "Settings were saved. Service update failed. $_"
         }
     } finally {
         Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
@@ -212,24 +253,9 @@ if ($Action -in 'SwitchIpset', 'UpdateIpset') {
         if ($Action -eq 'SwitchIpset') {
             Switch-Ipset $list
         } else {
-            $url = 'https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/.service/ipset-service.txt'
             $staged = $list + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
             try {
-                $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
-                if (Test-Path -LiteralPath $curl) {
-                    $tlsOption = if ((& $curl --version) -match 'libcurl/7') { '--ssl-no-revoke' } else { '--ssl-revoke-best-effort' }
-                    $curlOptions = @($tlsOption, '-L', '-f', '--max-time', '30', '-o', $staged)
-                    & $curl @curlOptions $url
-                    if ($LASTEXITCODE -in 18, 28) {
-                        Write-Warning "IPSet download interrupted (curl exit code $LASTEXITCODE). Retrying via the GitHub API."
-                        $apiUrl = 'https://api.github.com/repos/Flowseal/zapret-discord-youtube/contents/.service/ipset-service.txt?ref=main'
-                        & $curl @curlOptions -H 'Accept: application/vnd.github.raw+json' $apiUrl
-                    }
-                    if ($LASTEXITCODE -ne 0) { throw "IPSet download failed (curl exit code $LASTEXITCODE)." }
-                } else {
-                    Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -Uri $url -OutFile $staged
-                }
-                Test-IpsetDownload $staged
+                Get-IpsetDownload $staged
                 Install-StagedFile $staged $list
                 Write-Host 'IPSet updated.'
             } finally {

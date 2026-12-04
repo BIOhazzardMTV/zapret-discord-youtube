@@ -13,7 +13,7 @@ if ($Test) {
         if ($LASTEXITCODE -ne 0) { throw "Test engine build failed ($LASTEXITCODE)." }
         & $csc @options /main:InterfaceBindingTests "/out:$output" @sources $testSource
         if ($LASTEXITCODE -ne 0) { throw "Launcher test build failed ($LASTEXITCODE)." }
-        & $output $engine
+        & $output $engine (Join-Path (Split-Path $PSScriptRoot) 'service.bat')
         if ($LASTEXITCODE -ne 0) { throw "Launcher tests failed ($LASTEXITCODE)." }
     } finally {
         Remove-Item -LiteralPath $output,$engine -ErrorAction SilentlyContinue

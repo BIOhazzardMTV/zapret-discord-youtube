@@ -18,6 +18,8 @@ internal sealed class WinwsLauncher : ServiceBase
     private const string SettingsFlag = "--zapret-interfaces";
     private const string GameTcp = "ZAPRET_GAME_TCP";
     private const string GameUdp = "ZAPRET_GAME_UDP";
+    private const string YoutubeOptions = "ZAPRET_YOUTUBE_WS_OPTIONS";
+    private const string YoutubeProfile = "ZAPRET_YOUTUBE_WS_PROFILE";
     private static readonly Regex GamePorts = new Regex(@"(?<=[=,])(" + GameTcp + "|" + GameUdp + @")(?=[,\s]|$)");
     private static readonly string Bin = AppDomain.CurrentDomain.BaseDirectory;
     private readonly string arguments;
@@ -116,6 +118,10 @@ internal sealed class WinwsLauncher : ServiceBase
             .Select(name => Path.Combine(bin, name + "_UDP.bin")).ToArray();
         bool liveGameFilter = !service && GamePorts.IsMatch(arguments);
         string gameFilterPath = Path.Combine(bin, "..", "utils", "game_filter.enabled");
+        bool liveYoutube = arguments.Contains(YoutubeOptions) || arguments.Contains(YoutubeProfile);
+        string youtubePath = Path.Combine(bin, "..", "utils", "youtube_ws.enabled");
+        byte[] youtubeSettings = null;
+        string[] youtubeArguments = null;
         string activeArguments = null;
         byte[][] activeFakes = null;
         string refreshError = null;
@@ -128,6 +134,17 @@ internal sealed class WinwsLauncher : ServiceBase
                 try
                 {
                     string nextArguments = liveGameFilter ? ApplyGameFilter(arguments, gameFilterPath) : arguments;
+                    if (liveYoutube)
+                    {
+                        byte[] nextYoutubeSettings = ReadWatchedFile(youtubePath);
+                        if (youtubeSettings == null || !nextYoutubeSettings.SequenceEqual(youtubeSettings))
+                        {
+                            youtubeArguments = ReadYoutubeArguments(Path.GetDirectoryName(bin));
+                            youtubeSettings = nextYoutubeSettings;
+                        }
+                        nextArguments = nextArguments.Replace(YoutubeOptions, youtubeArguments[0])
+                            .Replace(YoutubeProfile, youtubeArguments[1]);
+                    }
                     var nextFakes = fakePaths.Select(ReadWatchedFile).ToArray();
                     bool argumentsChanged = activeArguments != nextArguments;
                     reload = activeArguments != null && (argumentsChanged ||
@@ -138,7 +155,7 @@ internal sealed class WinwsLauncher : ServiceBase
                 }
                 catch (Exception error)
                 {
-                    if (!(error is IOException || error is UnauthorizedAccessException)) throw;
+                    if (!(error is IOException || error is UnauthorizedAccessException || error is Win32Exception)) throw;
                     if (error.Message != refreshError) log(error.Message);
                     refreshError = error.Message;
                 }
@@ -214,6 +231,33 @@ internal sealed class WinwsLauncher : ServiceBase
         {
             foreach (var worker in running.Values) StopProcess(worker.Item2);
         }
+    }
+
+    private static string[] ReadYoutubeArguments(string root)
+    {
+        const string optionsKey = "options=";
+        const string profileKey = "profile=";
+        var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            "/d /v:off /c \"\"" + Path.Combine(root, "service.bat") + "\" youtube_ws_args\"")
+        {
+            WorkingDirectory = root,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            CreateNoWindow = true
+        };
+        var process = Process.Start(info);
+        try
+        {
+            if (!process.WaitForExit(5000) || process.ExitCode != 0)
+                throw new IOException("Could not read the YouTube WS settings.");
+            string options = process.StandardOutput.ReadLine();
+            string profile = process.StandardOutput.ReadLine();
+            if (options == null || !options.StartsWith(optionsKey, StringComparison.Ordinal) ||
+                profile == null || !profile.StartsWith(profileKey, StringComparison.Ordinal))
+                throw new IOException("Invalid YouTube WS arguments from service.bat.");
+            return new[] { options.Substring(optionsKey.Length), profile.Substring(profileKey.Length) };
+        }
+        finally { StopProcess(process); }
     }
 
     private static byte[] ReadWatchedFile(string path)

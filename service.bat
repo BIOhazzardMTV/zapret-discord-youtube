@@ -5,6 +5,7 @@ if exist "%~dp0.service\version.txt" set /p "LOCAL_VERSION="<"%~dp0.service\vers
 
 :: External commands
 if "%~1"=="service_args" goto print_service_args
+if "%~1"=="youtube_ws_args" goto print_youtube_ws_args
 
 if "%~1"=="status_zapret" (
     call :test_service zapret soft
@@ -37,6 +38,11 @@ if "%~1"=="load_game_filter" (
 )
 
 if "%~1"=="load_youtube_ws" (
+    if "%~2"=="live" (
+        set "YoutubeWSOptions=ZAPRET_YOUTUBE_WS_OPTIONS"
+        set "YoutubeWSProfile=ZAPRET_YOUTUBE_WS_PROFILE"
+        exit /b 0
+    )
     call :youtube_ws_status
     exit /b
 )
@@ -907,6 +913,15 @@ exit /b
 
 
 :: YOUTUBE WS ===========================
+:print_youtube_ws_args
+:: Keep any exclamation marks in the configuration path.
+setlocal DisableDelayedExpansion
+call :youtube_ws_status
+echo(options=%YoutubeWSOptions%
+echo(profile=%YoutubeWSProfile%
+exit /b 0
+
+
 :youtube_ws_status
 set "YoutubeWSFile=%~dp0utils\youtube_ws.enabled"
 set "YoutubeWSRequestedMode="
@@ -924,7 +939,6 @@ call :youtube_ws_mode ws-fake "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=
 call :youtube_ws_mode ws-disorder "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero"
 call :youtube_ws_mode ws-disorder2 "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero"
 
-if not exist "%YoutubeWSFile%" call :save_youtube_ws_settings
 if /i "%YoutubeWSMode%"=="disabled" exit /b 0
 
 :: Both launch paths resolve these Lua files from bin.
@@ -960,19 +974,10 @@ set /p "YoutubeWSChoice=Select option (0-!YoutubeWSModeCount!, default: 0): "
 set "YoutubeWSMode="
 for /l %%N in (1,1,!YoutubeWSModeCount!) do if "!YoutubeWSChoice!"=="%%N" set "YoutubeWSMode=!YoutubeWSMode%%N!"
 if not defined YoutubeWSMode goto menu
-call :save_youtube_ws_settings
-if errorlevel 1 (
-    echo Could not save the YouTube WS setting
-) else (
-    echo Restart the strategy or reinstall the service to apply the change
-)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\service-files.ps1" SaveYoutubeWS
+if errorlevel 1 echo Could not apply the YouTube WS setting.
 pause
 goto menu
-
-
-:save_youtube_ws_settings
-> "%YoutubeWSFile%" (echo mode=%YoutubeWSMode%) || exit /b 1
-exit /b 0
 
 
 :: CHECK UPDATES SWITCH =================

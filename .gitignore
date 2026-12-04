@@ -8,6 +8,7 @@
 /ipset_switched.flag*
 /lists/ipset-all.test-backup.txt*
 /utils/youtube_ws.enabled
+/utils/youtube_ws.enabled.*.tmp
 /lists/ipset-exclude-user.txt
 /lists/list-general-user.txt
 /lists/list-exclude-user.txt

@@ -48,7 +48,7 @@ try {
     Assert (-not (Test-Path -LiteralPath $list)) 'An originally missing list must remain absent after recovery.'
 
     $names = 'Get-HostsEntries', 'Test-HostsCurrent', 'Install-StagedFile', 'Replace-ActiveFile', 'Switch-Ipset', 'Test-IpsetDownload',
-        'Get-GameServiceArguments', 'Set-GameServicePath', 'Update-GameService'
+        'Get-StrategyServiceArguments', 'Set-StrategyServicePath', 'Update-StrategyService'
     . ([scriptblock]::Create(((Import-ScriptFunctions (Join-Path $root 'utils/service-files.ps1') $names) -join "`n")))
     $backup = "$list.backup"
     [IO.File]::WriteAllText($list, '192.0.2.0/24')
@@ -75,6 +75,43 @@ try {
     $failed = $false
     try { Test-IpsetDownload $downloadedIpset } catch { $failed = $true }
     Assert $failed 'An invalid network prefix must not pass download validation.'
+
+    # Use the actual UpdateIpset entry point with deterministic HTTP responses.
+    $menuLists = Join-Path $listsDir 'lists'
+    [void][IO.Directory]::CreateDirectory($menuLists)
+    [void][IO.Directory]::CreateDirectory($testUtils)
+    $menuList = Join-Path $menuLists 'ipset-all.txt'
+    $menuScript = Join-Path $testUtils 'service-files.ps1'
+    Copy-Item -LiteralPath (Join-Path $root 'utils/service-files.ps1') -Destination $menuScript
+    & {
+        function Test-Path([string]$LiteralPath) {
+            if ($LiteralPath -like '*\System32\curl.exe') { return $false }
+            Microsoft.PowerShell.Management\Test-Path -LiteralPath $LiteralPath
+        }
+        function Invoke-WebRequest([switch]$UseBasicParsing, [int]$TimeoutSec, [string]$Uri, [string]$OutFile, [hashtable]$Headers) {
+            if ($Uri -like 'https://raw.githubusercontent.com/*') {
+                if ($primaryUnavailable) { throw 'Simulated direct download failure.' }
+                [IO.File]::WriteAllText($OutFile, 'invalid CIDR')
+            } elseif ($Uri -like 'https://api.github.com/*' -and $Headers.Accept -eq 'application/vnd.github.raw+json') {
+                [IO.File]::WriteAllText($OutFile, $apiPayload)
+            } else {
+                throw 'Unexpected URL or media type.'
+            }
+        }
+
+        $apiPayload = '198.51.100.0/24'
+        foreach ($primaryUnavailable in $false, $true) {
+            [IO.File]::WriteAllText($menuList, '192.0.2.0/24')
+            $failure = $null
+            try { & $menuScript UpdateIpset } catch { $failure = $_ }
+            Assert ($null -eq $failure -and [IO.File]::ReadAllText($menuList) -eq $apiPayload) 'An invalid or failed direct download must install the valid GitHub API response.'
+        }
+        $apiPayload = 'invalid CIDR'
+        $failed = $false
+        try { & $menuScript UpdateIpset } catch { $failed = $true }
+        Assert ($failed -and [IO.File]::ReadAllText($menuList) -eq '198.51.100.0/24') 'Failed downloads must leave the active list unchanged.'
+    }
+
     $current = Join-Path $listsDir 'hosts'
     $downloaded = Join-Path $listsDir 'hosts.download'
     [IO.File]::WriteAllLines($downloaded, @('192.0.2.1 first.example', '192.0.2.2 middle.example', '2001:db8::1 last.example'))
@@ -101,13 +138,13 @@ try {
     [IO.File]::WriteAllLines((Join-Path $testUtils 'game_filter.enabled'), @('mode=all', 'tcp=4500-4501', 'udp=6500-6501'))
     $tlsProfile = 'general (FAKE TLS AUTO)'
     Copy-Item -LiteralPath (Join-Path $root 'service.bat'),(Join-Path $root 'general.bat'),(Join-Path $root "$tlsProfile.bat") -Destination $listsDir
-    $serviceArgs = Get-GameServiceArguments $listsDir 'general'
+    $serviceArgs = Get-StrategyServiceArguments $listsDir 'general'
     Assert ($serviceArgs -match '--wf-tcp-out=[^ ]*,4500-4501\b' -and $serviceArgs -match '--wf-udp-out=[^ ]*,6500-6501\b') 'The installed profile must receive the newly saved TCP and UDP ranges.'
-    $tlsArgs = Get-GameServiceArguments $listsDir $tlsProfile
+    $tlsArgs = Get-StrategyServiceArguments $listsDir $tlsProfile
     Assert ($tlsArgs -match '--chdir\b' -and $tlsArgs.Contains('--lua-init=@"..\lua\blobs.lua"') -and
         $tlsArgs.Contains('--name=GooglevideoWS') -and $tlsArgs -notmatch '%[A-Za-z]+%') 'The service parser must preserve Lua paths and expand YouTube WS options.'
     [IO.File]::WriteAllText((Join-Path $testUtils 'youtube_ws.enabled'), 'mode=disabled')
-    $withoutYoutubeWs = Get-GameServiceArguments $listsDir $tlsProfile
+    $withoutYoutubeWs = Get-StrategyServiceArguments $listsDir $tlsProfile
     Assert ($withoutYoutubeWs -notmatch '--name=GooglevideoWS|wssize-retry') 'Disabling YouTube WS must exclude its Lua options and profile.'
     [IO.File]::Delete((Join-Path $testUtils 'youtube_ws.enabled'))
 
@@ -137,26 +174,37 @@ try {
             [pscustomobject]@{ ReturnValue = 0 }
         }
 
-        Update-GameService $listsDir
+        Update-StrategyService $listsDir
         Assert ($commands.Count -eq 3 -and $commands[0] -eq 'stop' -and $commands[1].EndsWith($serviceArgs) -and $commands[2] -eq 'start') 'Updating a running service must restart the same strategy with the saved ports.'
 
         $commands.Clear()
         $controller.Status = 'Stopped'
-        Update-GameService $listsDir
+        Update-StrategyService $listsDir
         Assert ($commands.Count -eq 1 -and $commands[0].EndsWith($serviceArgs)) 'Updating a stopped service must leave it stopped.'
 
         $commands.Clear()
         $controller.Status = 'Running'
         $launch.Fail = $true
         $failed = $false
-        try { Update-GameService $listsDir } catch { $failed = $true }
+        try { Update-StrategyService $listsDir } catch { $failed = $true }
         Assert ($failed -and $commands.Count -eq 5 -and $commands[3] -eq $oldPath -and $commands[4] -eq 'start') 'A failed restart must restore the previous service command and start it again.'
+
+        $commands.Clear()
+        $env:YoutubeWSMode = 'ws-fake'
+        try { & $menuScript SaveYoutubeWS } finally { Remove-Item Env:YoutubeWSMode }
+        Assert ($commands.Count -eq 3 -and $commands[0] -eq 'stop' -and $commands[2] -eq 'start' -and
+            $commands[1].Contains('--name=GooglevideoWS') -and $commands[1].Contains('--blob=gz:0x00000000') -and
+            $commands[1].Contains(',4500-4501')) 'Saving YouTube WS must apply the selected mode and preserve Game Filter in the running service.'
     }
     Write-Host 'Maintenance regression tests passed.'
 } finally {
     if (Test-Path -LiteralPath $testUtils) {
         Get-ChildItem -LiteralPath $testUtils -File -Force | Remove-Item -Force
         Remove-Item -LiteralPath $testUtils
+    }
+    if ($menuLists -and (Test-Path -LiteralPath $menuLists)) {
+        Get-ChildItem -LiteralPath $menuLists -File -Force | Remove-Item -Force
+        Remove-Item -LiteralPath $menuLists
     }
     Get-ChildItem -LiteralPath $listsDir -File -Force | Remove-Item -Force
     Remove-Item -LiteralPath $listsDir
