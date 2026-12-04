@@ -20,7 +20,7 @@ if ($Test) {
     }
 } else {
     $bin = Join-Path (Split-Path $PSScriptRoot) 'bin'
-    if (-not (Test-Path -LiteralPath (Join-Path $bin 'winws-engine.exe'))) { throw "Bundled winws-engine.exe is missing." }
+    if (-not (Test-Path -LiteralPath (Join-Path $bin 'winws2.exe'))) { throw "Bundled winws2.exe is missing." }
     $output = Join-Path $bin 'winws.exe'
     & $csc @options "/win32manifest:$PSScriptRoot\winws.manifest" "/out:$output" @sources
     if ($LASTEXITCODE -ne 0) { throw "Launcher build failed ($LASTEXITCODE)." }

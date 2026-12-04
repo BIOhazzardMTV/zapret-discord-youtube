@@ -82,7 +82,8 @@ internal sealed class WinwsLauncher : ServiceBase
         string option = argument.Split('=')[0].TrimStart('-');
         if (!option.StartsWith("wf-", StringComparison.Ordinal)) return false;
         // getopt_long_only also accepts unambiguous prefixes of these options.
-        return option == "wf-raw" || "wf-iface".StartsWith(option, StringComparison.Ordinal) ||
+        return option == "wf-raw" || "wf-raw-filter".StartsWith(option, StringComparison.Ordinal) ||
+            "wf-iface".StartsWith(option, StringComparison.Ordinal) ||
             "wf-save".StartsWith(option, StringComparison.Ordinal);
     }
 
@@ -96,7 +97,7 @@ internal sealed class WinwsLauncher : ServiceBase
     {
         ProcessJob.ContainChildren();
         using (var settings = OpenSettings())
-            return Watch(settings, Path.Combine(Bin, "winws-engine.exe"), arguments, supportsBinding, service, stopping, log);
+            return Watch(settings, Path.Combine(Bin, "winws2.exe"), arguments, supportsBinding, service, stopping, log);
     }
 
     internal static int Watch(InterfaceSettings settings, string engine, string arguments, bool supportsBinding,
@@ -106,7 +107,6 @@ internal sealed class WinwsLauncher : ServiceBase
         var running = new Dictionary<int, Tuple<Adapter, Process>>();
         var failures = new HashSet<int>();
         string lastError = null;
-        string presetFilter = null;
         try
         {
             while (!stopping.WaitOne(0))
@@ -128,7 +128,7 @@ internal sealed class WinwsLauncher : ServiceBase
                 }
 
                 if (selected != null && !supportsBinding)
-                    throw new InvalidOperationException("Interface binding requires generated winws filters and explicit preset arguments.");
+                    throw new InvalidOperationException("Interface binding requires explicit preset arguments without a custom interface or raw filter.");
                 var desired = (selected ?? unrestricted).ToDictionary(adapter => adapter.Index);
                 foreach (var entry in running.ToArray())
                 {
@@ -158,18 +158,12 @@ internal sealed class WinwsLauncher : ServiceBase
                     StopProcess(process);
                 }
 
-                if (selected != null && selected.Length > 0 && presetFilter == null)
-                {
-                    presetFilter = GenerateFilter(engine, arguments, service, stopping);
-                    continue;
-                }
-
                 foreach (var adapter in desired.Values)
                 {
                     if (stopping.WaitOne(0)) break;
                     if (running.ContainsKey(adapter.Index)) continue;
-                    string filter = adapter.Index == 0 ? "" : "--wf-raw=\"ifIdx=" +
-                        adapter.Index.ToString(CultureInfo.InvariantCulture) + " and (" + presetFilter + ")\" ";
+                    string filter = adapter.Index == 0 ? "" : "--wf-raw-filter=ifIdx=" +
+                        adapter.Index.ToString(CultureInfo.InvariantCulture) + " ";
                     var process = StartEngine(engine, filter + arguments, service);
                     running.Add(adapter.Index, Tuple.Create(adapter, process));
                     if (adapter.Index != 0 && !failures.Contains(adapter.Index))
@@ -193,34 +187,6 @@ internal sealed class WinwsLauncher : ServiceBase
             UseShellExecute = false,
             CreateNoWindow = service
         });
-    }
-
-    private static string GenerateFilter(string engine, string arguments, bool service, WaitHandle stopping)
-    {
-        // --wf-iface also restricts subIfIdx, so constrain the generated preset filter by ifIdx alone.
-        string path = Path.GetTempFileName();
-        try
-        {
-            var probe = StartEngine(engine, "--wf-save=\"" + path + "\" " + arguments, service);
-            try
-            {
-                var timer = Stopwatch.StartNew();
-                while (!probe.WaitForExit(100))
-                {
-                    if (stopping.WaitOne(0)) return null;
-                    if (timer.ElapsedMilliseconds >= 10000)
-                        throw new System.TimeoutException("Timed out generating the preset's WinDivert filter.");
-                }
-                string filter = Regex.Replace(File.ReadAllText(path), @"\s+", " ").Trim();
-                if (probe.ExitCode != 0 || filter.Length == 0 || filter.Contains("\"") ||
-                    Encoding.UTF8.GetByteCount(filter) > 16340)
-                    throw new InvalidOperationException("Could not generate the preset's WinDivert filter (exit " +
-                        probe.ExitCode + ").");
-                return filter;
-            }
-            finally { StopProcess(probe); }
-        }
-        finally { File.Delete(path); }
     }
 
     private static void StopProcess(Process process)

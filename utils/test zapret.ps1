@@ -1,4 +1,4 @@
-$hasErrors = $false
+﻿$hasErrors = $false
 
 $rootDir = Split-Path $PSScriptRoot
 $listsDir = Join-Path $rootDir "lists"
@@ -20,7 +20,7 @@ function Get-IpsetStatus {
 function Wait-WinwsReady {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while ($timer.ElapsedMilliseconds -lt 5000) {
-        if (Get-Process -Name "winws-engine" -ErrorAction SilentlyContinue) {
+        if (Get-Process -Name "winws2" -ErrorAction SilentlyContinue) {
             Start-Sleep -Milliseconds 300
             return $true
         }
@@ -211,6 +211,7 @@ function Invoke-DpiSuite {
 
         foreach ($test in $tests) {
             $curlArgs = @(
+                "-q", "--noproxy", "*",
                 "--range", $rangeSpec,
                 "-m", $TimeoutSeconds,
                 "--connect-timeout", ([Math]::Min(3, $TimeoutSeconds)),
@@ -615,16 +616,19 @@ if (-not $batFiles -or $batFiles.Count -eq 0) {
     exit 1
 }
 
-# Stop winws
+# Stop winws/winws2
 function Stop-Zapret {
-    Get-Process -Name "winws" -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-Process -Name "winws", "winws2" -ErrorAction SilentlyContinue | Stop-Process -Force
 }
 
-# Capture/restore running winws instances to return user ipset/config
+# Restore launchers and standalone engines without duplicating launcher-managed workers.
 function Get-WinwsSnapshot {
     try {
-        return Get-CimInstance Win32_Process -Filter "Name='winws.exe'" |
-            Select-Object ProcessId, CommandLine, ExecutablePath
+        $processes = @(Get-CimInstance Win32_Process -Filter "Name='winws.exe' OR Name='winws2.exe'")
+        $launcherIds = @($processes | Where-Object Name -eq 'winws.exe' | ForEach-Object ProcessId)
+        return $processes | Where-Object {
+            $_.Name -eq 'winws.exe' -or $_.ParentProcessId -notin $launcherIds
+        } | Select-Object ProcessId, CommandLine, ExecutablePath
     } catch {
         return @()
     }
@@ -638,7 +642,7 @@ function Restore-WinwsSnapshot {
     $current = @()
     try { $current = (Get-WinwsSnapshot).CommandLine } catch { $current = @() }
 
-    Write-Host "[INFO] Restoring previously running winws instances..." -ForegroundColor DarkGray
+    Write-Host "[INFO] Restoring previously running zapret instances..." -ForegroundColor DarkGray
     foreach ($p in $snapshot) {
         if (-not $p.ExecutablePath) { continue }
 
@@ -651,25 +655,73 @@ function Restore-WinwsSnapshot {
         # A quoted token is unambiguous; an unquoted one may contain spaces, so
         # fall back to the known executable path before guessing at whitespace.
         $processArgs = $null
-        if ($p.CommandLine -match '^\s*"[^"]*"\s*(.*)$') {
+        if ($p.CommandLine -match '(?s)^\s*"[^"]*"\s*(.*)$') {
             $processArgs = $matches[1].Trim()
         } elseif ($p.CommandLine -and $p.CommandLine.StartsWith($exe, [StringComparison]::OrdinalIgnoreCase)) {
             $processArgs = $p.CommandLine.Substring($exe.Length).Trim()
-        } elseif ($p.CommandLine -match '^\s*\S+\s*(.*)$') {
+        } elseif ($p.CommandLine -match '(?s)^\s*\S+\s*(.*)$') {
             $processArgs = $matches[1].Trim()
         }
 
         if (-not $processArgs) {
-            Write-Host "[WARN] Could not read arguments of previous winws instance ($exe); skipping restore." -ForegroundColor Yellow
+            Write-Host "[WARN] Could not read arguments of previous zapret instance ($exe); skipping restore." -ForegroundColor Yellow
             continue
         }
 
         try {
             Start-Process -FilePath $exe -ArgumentList $processArgs -WorkingDirectory (Split-Path $exe -Parent) -WindowStyle Minimized | Out-Null
         } catch {
-            Write-Host "[WARN] Failed to restore previous winws instance ($exe): $_" -ForegroundColor Yellow
+            Write-Host "[WARN] Failed to restore previous zapret instance ($exe): $_" -ForegroundColor Yellow
         }
     }
+}
+
+function Get-TestReportHeader {
+    param(
+        [string]$ServiceFile,
+        [DateTimeOffset]$StartedAt,
+        [string]$TestType,
+        [string]$IpsetStatus,
+        [int]$TestedConfigCount,
+        [int]$SelectedConfigCount,
+        [int]$TargetCount
+    )
+
+    $zapretVersion = "unknown"
+    try {
+        $versionMatch = Select-String -LiteralPath $ServiceFile -Pattern '^\s*@?set\s+"LOCAL_VERSION=([^"\s]+)"\s*$' -ErrorAction Stop |
+            Select-Object -First 1
+        if ($versionMatch) { $zapretVersion = $versionMatch.Matches[0].Groups[1].Value }
+    } catch { }
+
+    $windows = "unknown"
+    try {
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem -Property Caption, BuildNumber -OperationTimeoutSec 5 -ErrorAction Stop
+        if ($os.Caption) {
+            $windows = $os.Caption.Trim()
+            if ($os.BuildNumber) { $windows += " (build $($os.BuildNumber))" }
+        }
+    } catch { }
+
+    $curlVersion = "unknown"
+    try {
+        $curlVersionOutput = @(& curl.exe --version 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $curlVersionOutput.Count -gt 0 -and $curlVersionOutput[0] -match '^curl\s+(.+)$') {
+            $curlVersion = $Matches[1].Trim()
+        }
+    } catch { }
+
+    "=== ZAPRET TEST REPORT ==="
+    "Zapret     : $zapretVersion"
+    "Started    : $($StartedAt.ToString('yyyy-MM-dd HH:mm:ss zzz', [Globalization.CultureInfo]::InvariantCulture))"
+    "Test type  : $TestType"
+    "IPSet      : $IpsetStatus"
+    "Configs    : $TestedConfigCount of $SelectedConfigCount tested"
+    "Targets    : $TargetCount per config"
+    "Windows    : $windows"
+    "PowerShell : $($PSVersionTable.PSVersion)"
+    "curl       : $curlVersion"
+    ""
 }
 
 $env:NO_UPDATE_CHECK = "1"
@@ -684,14 +736,19 @@ Write-Host "============================================================" -Foreg
 
 $testsFailed = $false
 try {
-    # Save original ipset status and switch to 'any' for accurate DPI tests
+    # IPSet setup
     if (($originalIpsetStatus -ne "any") -and ($testType -eq 'dpi')) {
         Write-Host "[WARNING] Ipset is in '$originalIpsetStatus' mode. Switching to 'any' for accurate DPI tests..." -ForegroundColor Yellow
         Write-Host "[WARNING] If the window is closed, IPSet will be restored on the next test run." -ForegroundColor Yellow
         Set-IpsetMode -mode "any"
     }
+    $testIpsetStatus = "unknown"
+    try { $testIpsetStatus = Get-IpsetStatus } catch { }
+    $testStartedAt = [DateTimeOffset]::Now
+
     Write-Host "[WARNING] Tests may take several minutes to complete. Please wait..." -ForegroundColor Yellow
 
+    $failedConfigs = @()
     $configNum = 0
     foreach ($file in $batFiles) {
     $configNum++
@@ -708,10 +765,11 @@ try {
     $proc = Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$($file.FullName)`"" -WorkingDirectory $targetDir -PassThru -WindowStyle Minimized
     
     # Wait init
-    if (-not (Wait-WinwsReady)) {
-        Write-Host "  > Strategy failed to start (winws-engine process not found). Skipping..." -ForegroundColor Red
+    if (-not $proc -or -not (Wait-WinwsReady)) {
+        $failedConfigs += $file.Name
         Stop-Zapret
-        if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+        Write-Host "  > Strategy failed to start (winws2 process not found). Skipping..." -ForegroundColor Red
+        if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
         continue
     }
     
@@ -735,7 +793,7 @@ try {
                     @{ Label = "TLS1.3"; Args = @("--tlsv1.3", "--tls-max", "1.3") }
                 )
 
-                $baseArgs = @("-I", "-s", "-m", $curlTimeoutSeconds, "--connect-timeout", ([Math]::Min(2, $curlTimeoutSeconds)), "-o", "NUL", "-w", "%{http_code}", "--show-error")
+                $baseArgs = @("-q", "--noproxy", "*", "-I", "-s", "-m", $curlTimeoutSeconds, "--connect-timeout", ([Math]::Min(2, $curlTimeoutSeconds)), "-o", "NUL", "-w", "%{http_code}", "--show-error")
                 foreach ($test in $tests) {
                     try {
                         $curlArgs = $baseArgs + $test.Args
@@ -927,10 +985,16 @@ try {
         }
     }
 
+    $configsInTestOrder = foreach ($res in $globalResults) {
+        if ($analytics.ContainsKey($res.Config)) {
+            $res.Config
+        }
+    }
+
     Write-Host ""
     Write-Host "=== ANALYTICS ===" -ForegroundColor Cyan
     $maxConfigLen = ($analytics.Keys | ForEach-Object { $_.Length } | Measure-Object -Maximum).Maximum
-    foreach ($config in $analytics.Keys) {
+    foreach ($config in $configsInTestOrder) {
         $a = $analytics[$config]
         $configPadded = $config.PadRight($maxConfigLen)
         if ($a.ContainsKey('PingOK')) {
@@ -975,10 +1039,27 @@ try {
     }
     Write-Host ""
 
-    # Save to file
+    # Test report
     $dateStr = Get-Date -Format "yyyy-MM-dd_HH-mm-ss"
     $resultFile = Join-Path $resultsDir "test_results_$dateStr.txt"
     $resultLines = New-Object System.Collections.Generic.List[string]
+    $targetCount = if ($testType -eq "dpi") { $dpiTargets.Count } else { $targetList.Count }
+    $testedConfigCount = @($globalResults | Where-Object { $_.Results }).Count
+    $reportHeader = Get-TestReportHeader -ServiceFile (Join-Path $rootDir "service.bat") -StartedAt $testStartedAt `
+        -TestType $testType -IpsetStatus $testIpsetStatus -TestedConfigCount $testedConfigCount `
+        -SelectedConfigCount $batFiles.Count -TargetCount $targetCount
+    $resultLines.AddRange([string[]]$reportHeader)
+
+    if ($failedConfigs.Count -gt 0) {
+        [void]$resultLines.Add("=== STRATEGIES THAT FAILED TO START ===")
+        $resultLines.AddRange([string[]]$failedConfigs)
+        [void]$resultLines.Add("")
+    }
+
+    $maxHttpLen = [int]($globalResults | Where-Object { $_.Type -eq 'standard' } |
+        ForEach-Object { $_.Results } | ForEach-Object { ($_.HttpTokens -join ' ').Length } |
+        Measure-Object -Maximum).Maximum
+
     foreach ($res in $globalResults) {
         $config = $res.Config
         $type = $res.Type
@@ -986,8 +1067,8 @@ try {
         [void]$resultLines.Add("Config: $config (Type: $type)")
         if ($type -eq 'standard') {
             foreach ($targetRes in $results) {
-                $name = $targetRes.Name
-                $http = $targetRes.HttpTokens -join ' '
+                $name = $targetRes.Name.PadRight($maxNameLen)
+                $http = ($targetRes.HttpTokens -join ' ').PadRight($maxHttpLen)
                 $ping = $targetRes.PingResult
                 [void]$resultLines.Add("  $name : $http | Ping: $ping")
             }
@@ -1018,7 +1099,7 @@ try {
     # Add analytics
     [void]$resultLines.Add("=== ANALYTICS ===")
     $maxConfigLen = ($analytics.Keys | ForEach-Object { $_.Length } | Measure-Object -Maximum).Maximum
-    foreach ($config in $analytics.Keys) {
+    foreach ($config in $configsInTestOrder) {
         $a = $analytics[$config]
         $configPadded = $config.PadRight($maxConfigLen)
         if ($a.ContainsKey('PingOK')) {

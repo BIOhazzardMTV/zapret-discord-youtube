@@ -69,8 +69,9 @@ internal static class InterfaceBindingTests
                 string[] args = File.ReadAllLines(file);
                 if (args.Length == 0) continue;
                 if (index != 0)
-                    Expect(args[0] == "--wf-raw=ifIdx=" + index + " and (outbound and tcp.DstPort=443)",
+                    Expect(args[0] == "--wf-raw-filter=ifIdx=" + index,
                         "Binding should compose with the preset filter without restricting SubIfIdx.");
+                Expect(args.Contains("--wf-tcp-out=443"), "Keep the preset port filter");
                 Expect(args.Contains("--comment=original strategy"), "Preserve quoted preset arguments");
                 return pid;
             }
@@ -102,7 +103,7 @@ internal static class InterfaceBindingTests
             {
                 try
                 {
-                    string args = "\"--comment=original strategy\" \"--fixture=" + dir + "\"";
+                    string args = "--wf-tcp-out=443 \"--comment=original strategy\" \"--fixture=" + dir + "\"";
                     WinwsLauncher.Watch(settings, engine, args, true, service, stop, Console.WriteLine);
                 }
                 catch (Exception error) { failure = error; }
@@ -153,14 +154,8 @@ internal static class FakeWinws
 {
     private static void Main(string[] args)
     {
-        string save = args.FirstOrDefault(arg => arg.StartsWith("--wf-save="));
-        if (save != null)
-        {
-            File.WriteAllText(save.Substring("--wf-save=".Length), "outbound\n  and tcp.DstPort=443\n");
-            return;
-        }
         string dir = args.Single(arg => arg.StartsWith("--fixture=")).Substring("--fixture=".Length);
-        var binding = Regex.Match(args[0], @"^--wf-raw=ifIdx=(\d+) and ");
+        var binding = Regex.Match(args[0], @"^--wf-raw-filter=ifIdx=(\d+)$");
         string index = binding.Success ? binding.Groups[1].Value : "0";
         int pid = System.Diagnostics.Process.GetCurrentProcess().Id;
         File.WriteAllLines(Path.Combine(dir, index + "-" + pid + ".log"), args);

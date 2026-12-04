@@ -102,13 +102,18 @@ try {
     $tlsProfile = 'general (FAKE TLS AUTO)'
     Copy-Item -LiteralPath (Join-Path $root 'service.bat'),(Join-Path $root 'general.bat'),(Join-Path $root "$tlsProfile.bat") -Destination $listsDir
     $serviceArgs = Get-GameServiceArguments $listsDir 'general'
-    Assert ($serviceArgs -match '--wf-tcp [^ ]*,4500-4501\b' -and $serviceArgs -match '--wf-udp [^ ]*,6500-6501\b') 'The installed profile must receive the newly saved TCP and UDP ranges.'
+    Assert ($serviceArgs -match '--wf-tcp-out=[^ ]*,4500-4501\b' -and $serviceArgs -match '--wf-udp-out=[^ ]*,6500-6501\b') 'The installed profile must receive the newly saved TCP and UDP ranges.'
     $tlsArgs = Get-GameServiceArguments $listsDir $tlsProfile
-    Assert (([regex]::Matches($tlsArgs, '--dpi-desync-fake-tls !(?=\s|$)')).Count -eq 5 -and $tlsArgs -notmatch 'EXCL_MARK') 'The service parser must preserve all five built-in TLS markers.'
+    Assert ($tlsArgs -match '--chdir\b' -and $tlsArgs.Contains('--lua-init=@"..\lua\blobs.lua"') -and
+        $tlsArgs.Contains('--name=GooglevideoWS') -and $tlsArgs -notmatch '%[A-Za-z]+%') 'The service parser must preserve Lua paths and expand YouTube WS options.'
+    [IO.File]::WriteAllText((Join-Path $testUtils 'youtube_ws.enabled'), 'mode=disabled')
+    $withoutYoutubeWs = Get-GameServiceArguments $listsDir $tlsProfile
+    Assert ($withoutYoutubeWs -notmatch '--name=GooglevideoWS|wssize-retry') 'Disabling YouTube WS must exclude its Lua options and profile.'
+    [IO.File]::Delete((Join-Path $testUtils 'youtube_ws.enabled'))
 
     & {
         $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\zapret'
-        $oldPath = '"{0}" --zapret-service --wf-tcp 443,12' -f (Join-Path $listsDir 'bin\winws.exe')
+        $oldPath = '"{0}" --zapret-service --wf-tcp-out=443,12' -f (Join-Path $listsDir 'bin\winws.exe')
         $commands = New-Object 'System.Collections.Generic.List[string]'
         $controller = [pscustomobject]@{ Status = 'Running' }
         $launch = [pscustomobject]@{ Fail = $false }

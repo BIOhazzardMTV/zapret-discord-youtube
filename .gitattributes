@@ -2,3 +2,4 @@
 *.ps1 text eol=crlf
 *.txt text eol=crlf
 .service/version.txt text eol=lf
+*.lua text eol=crlf

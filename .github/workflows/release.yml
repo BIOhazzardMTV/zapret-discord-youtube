@@ -165,6 +165,7 @@ jobs:
 
           cp -r bin "$NAME/"
           cp release-launcher/winws.exe "$NAME/bin/winws.exe"
+          cp -r lua "$NAME/"
           cp -r lists "$NAME/"
           cp -r utils "$NAME/"
           cp *.bat "$NAME/"
