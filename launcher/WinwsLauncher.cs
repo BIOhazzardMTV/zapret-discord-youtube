@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
@@ -108,9 +107,10 @@ internal sealed class WinwsLauncher : ServiceBase
     internal static int Watch(InterfaceSettings settings, string engine, string arguments, bool supportsBinding,
         bool service, WaitHandle stopping, Action<string> log)
     {
-        var unrestricted = new[] { new Adapter("", 0, null) };
-        var running = new Dictionary<int, Tuple<Adapter, Process>>();
-        var failures = new HashSet<int>();
+        Process running = null;
+        Adapter[] activeBindings = null;
+        string activeBindingNames = null;
+        bool failed = false;
         string bin = Path.GetDirectoryName(engine);
         var fakePaths = new[] { "ACTIVE_DISCORD", "ACTIVE_GAME" }
             .Where(name => Regex.IsMatch(arguments, @"\b" + name + @"(?:_UDP\.bin)?\b",
@@ -176,52 +176,53 @@ internal sealed class WinwsLauncher : ServiceBase
                     lastError = error.Message;
                 }
 
-                if (selected != null && !supportsBinding)
-                    throw new InvalidOperationException("Interface binding requires explicit preset arguments without a custom interface or raw filter.");
-                var desired = (selected ?? unrestricted).ToDictionary(adapter => adapter.Index);
-                foreach (var entry in running.ToArray())
+                if (selected != null)
                 {
-                    var previous = entry.Value.Item1;
-                    var process = entry.Value.Item2;
-                    Adapter current;
-                    if (!reload && desired.TryGetValue(entry.Key, out current) && previous.Id == current.Id)
+                    if (!supportsBinding)
+                        throw new InvalidOperationException("Interface binding requires explicit preset arguments without a custom interface or raw filter.");
+                    Array.Sort(selected, (left, right) => left.Index.CompareTo(right.Index));
+                }
+
+                if (running != null)
+                {
+                    bool bindingsChanged = selected == null || activeBindings == null
+                        ? selected != activeBindings
+                        : selected.Length != activeBindings.Length || selected.Where((adapter, index) =>
+                            adapter.Index != activeBindings[index].Index || adapter.Id != activeBindings[index].Id).Any();
+                    if (reload || bindingsChanged)
                     {
-                        if (!process.HasExited)
-                        {
-                            failures.Remove(entry.Key);
-                            continue;
-                        }
-                        if (entry.Key == 0) return process.ExitCode;
-                        if (failures.Add(entry.Key))
-                            log(string.Format("winws exited for {0} ({1}) with code {2}. Retrying.",
-                                previous.Name, previous.Index, process.ExitCode));
+                        if (activeBindingNames != null) log("Released " + activeBindingNames + ".");
+                        failed = false;
                     }
                     else
                     {
-                        if (entry.Key != 0)
-                            log(string.Format("Released {0} ({1}).", previous.Name, previous.Index));
-                        failures.Remove(entry.Key);
+                        if (!running.HasExited)
+                        {
+                            failed = false;
+                            stopping.WaitOne(1000);
+                            continue;
+                        }
+                        if (activeBindings == null) return running.ExitCode;
+                        if (!failed)
+                            log(string.Format("winws exited for {0} with code {1}. Retrying.",
+                                activeBindingNames, running.ExitCode));
+                        failed = true;
                     }
-                    running.Remove(entry.Key);
+                    var process = running;
+                    running = null;
                     StopProcess(process);
                 }
 
-                if (activeArguments == null)
+                if (activeArguments != null && (selected == null || selected.Length > 0) && !stopping.WaitOne(0))
                 {
-                    stopping.WaitOne(1000);
-                    continue;
-                }
-
-                foreach (var adapter in desired.Values)
-                {
-                    if (stopping.WaitOne(0)) break;
-                    if (running.ContainsKey(adapter.Index)) continue;
-                    string filter = adapter.Index == 0 ? "" : "--wf-raw-filter=ifIdx=" +
-                        adapter.Index.ToString(CultureInfo.InvariantCulture) + " ";
-                    var process = StartEngine(engine, filter + activeArguments, service);
-                    running.Add(adapter.Index, Tuple.Create(adapter, process));
-                    if (adapter.Index != 0 && !failures.Contains(adapter.Index))
-                        log(string.Format("Started winws for {0} ({1}).", adapter.Name, adapter.Index));
+                    string filter = selected == null ? "" : "--wf-raw-filter=\"" + string.Join(" or ",
+                        selected.Select(adapter => "ifIdx=" + adapter.Index.ToString(CultureInfo.InvariantCulture))) + "\" ";
+                    running = StartEngine(engine, filter + activeArguments, service);
+                    activeBindings = selected;
+                    activeBindingNames = selected == null ? null : string.Join(", ",
+                        selected.Select(adapter => string.Format("{0} ({1})", adapter.Name, adapter.Index)));
+                    if (activeBindingNames != null && !failed)
+                        log("Started winws for " + activeBindingNames + ".");
                 }
                 stopping.WaitOne(1000);
             }
@@ -229,7 +230,7 @@ internal sealed class WinwsLauncher : ServiceBase
         }
         finally
         {
-            foreach (var worker in running.Values) StopProcess(worker.Item2);
+            if (running != null) StopProcess(running);
         }
     }
 

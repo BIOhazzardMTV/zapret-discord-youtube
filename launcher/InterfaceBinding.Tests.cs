@@ -102,7 +102,7 @@ internal static class InterfaceBindingTests
             watcher.Start();
             try
             {
-                int first = WaitForWorker(dir, 0);
+                int first = WaitForWorker(dir, "0");
                 if (!service)
                 {
                     string[] initial = File.ReadAllLines(Path.Combine(dir, "0-" + first + ".log"));
@@ -114,7 +114,7 @@ internal static class InterfaceBindingTests
                 File.WriteAllText(replacement, "other");
                 File.SetLastWriteTimeUtc(replacement, stamp);
                 File.Replace(replacement, fake, null);
-                int reloaded = WaitForWorker(dir, 0, first);
+                int reloaded = WaitForWorker(dir, "0", first);
                 Expect(!IsRunning(first), "Replacing a fake must restart its worker even with the same file size and timestamp");
                 Expect(File.ReadAllLines(Path.Combine(dir, "0-" + reloaded + ".log")).Contains("--wf-tcp-out=443,12"),
                     "Start with Game Filter disabled when its settings are absent");
@@ -122,14 +122,14 @@ internal static class InterfaceBindingTests
                 if (!service)
                 {
                     File.WriteAllText(game, "mode=all\r\ntcp=4500-4501\r\nudp=6500-6501\r\n");
-                    int updated = WaitForWorker(dir, 0, reloaded);
+                    int updated = WaitForWorker(dir, "0", reloaded);
                     string[] arguments = File.ReadAllLines(Path.Combine(dir, "0-" + updated + ".log"));
                     Expect(!IsRunning(reloaded), "Stop the worker using the previous Game Filter ports");
                     Expect(arguments.Contains("--wf-tcp-out=443,4500-4501") && arguments.Contains("--wf-udp-out=443,6500-6501"),
                         "Apply the new TCP and UDP ranges to the running strategy");
 
                     File.WriteAllText(youtube, "mode=disabled");
-                    int disabled = WaitForWorker(dir, 0, updated);
+                    int disabled = WaitForWorker(dir, "0", updated);
                     arguments = File.ReadAllLines(Path.Combine(dir, "0-" + disabled + ".log"));
                     Expect(!IsRunning(updated) && !arguments.Contains("--name=GooglevideoWS") &&
                         !arguments.Contains("--lua-init=@..\\lua\\wssize-retry.lua") && arguments.Contains("--wf-tcp-out=443,4500-4501"),
@@ -153,20 +153,20 @@ internal static class InterfaceBindingTests
         }
     }
 
-    private static int WaitForWorker(string directory, int index, int exclude = 0)
+    private static int WaitForWorker(string directory, string indices, int exclude = 0)
     {
         for (int attempt = 0; attempt < 100; attempt++)
         {
-            foreach (var file in Directory.GetFiles(directory, index + "-*.log"))
+            foreach (var file in Directory.GetFiles(directory, indices + "-*.log"))
             {
                 int pid = int.Parse(Path.GetFileNameWithoutExtension(file).Split('-')[1]);
                 if (pid == exclude || !IsRunning(pid)) continue;
                 string[] args = File.ReadAllLines(file);
                 if (args.Length == 0) continue;
-                if (index != 0)
+                if (indices != "0")
                 {
-                    Expect(args[0] == "--wf-raw-filter=ifIdx=" + index,
-                        "Binding should compose with the preset filter without restricting SubIfIdx.");
+                    Expect(args[0] == "--wf-raw-filter=ifIdx=" + indices.Replace(",", " or ifIdx="),
+                        "Pass all selected indices as one filter argument without restricting SubIfIdx.");
                     Expect(args.Contains("--wf-tcp-out=443"), "Keep the preset port filter");
                 }
                 Expect(args.Contains("--comment=original strategy"), "Preserve quoted preset arguments");
@@ -174,7 +174,7 @@ internal static class InterfaceBindingTests
             }
             Thread.Sleep(100);
         }
-        throw new Exception("No worker for interface " + index);
+        throw new Exception("No single worker for interface selection " + indices);
     }
 
     private static bool IsRunning(int pid)
@@ -209,30 +209,29 @@ internal static class InterfaceBindingTests
             watcher.Start();
             try
             {
-                int unrestricted = WaitForWorker(dir, 0);
+                int unrestricted = WaitForWorker(dir, "0");
                 settings.Save(new[] { ethernet });
-                int originalEthernet = WaitForWorker(dir, 13);
+                int originalEthernet = WaitForWorker(dir, "13");
                 Expect(!IsRunning(unrestricted), "Stop the unrestricted worker before starting a restricted worker");
-                Volatile.Write(ref available, new[] { new Adapter("Local network", 13, ethernet.Id), wifi });
-                settings.Save(new[] { ethernet, wifi });
-                int originalWifi = WaitForWorker(dir, 22);
-                Expect(IsRunning(originalEthernet), "Renaming Ethernet at the same index keeps its worker");
+                settings.Save(new[] { wifi, ethernet });
+                int combined = WaitForWorker(dir, "13,22");
+                Expect(!IsRunning(originalEthernet), "Replace the old single-interface worker");
 
                 Volatile.Write(ref available, new[] { new Adapter("Local network", 41, ethernet.Id), wifi, reusedBinding });
-                int replacement = WaitForWorker(dir, 41);
-                Expect(!IsRunning(originalEthernet), "Stop the worker for the index now assigned to a different GUID");
-                Expect(IsRunning(originalWifi), "Keep the unaffected Wi-Fi worker");
-                Expect(settings.Read()[0].Index == 41, "Persist the replacement index");
+                int replacement = WaitForWorker(dir, "22,41");
+                Expect(!IsRunning(combined), "Stop the worker with the stale index before applying the new filter");
+                Expect(settings.Read().Single(adapter => adapter.Id == ethernet.Id).Index == 41,
+                    "Persist the replacement index");
 
                 Volatile.Write(ref available, new[] { reusedBinding });
-                for (int attempt = 0; attempt < 50 && (IsRunning(replacement) || IsRunning(originalWifi)); attempt++)
+                for (int attempt = 0; attempt < 50 && IsRunning(replacement); attempt++)
                     Thread.Sleep(100);
-                Expect(!IsRunning(replacement) && !IsRunning(originalWifi), "Stop capture when all selections disappear");
-                Expect(Directory.GetFiles(dir, "0-*.log").Length == 1, "Do not fall back to unrestricted capture");
-                Expect(Directory.GetFiles(dir, "13-*.log").Length == 1, "Do not start a worker for the reused name and index");
+                Expect(!IsRunning(replacement), "Stop capture when all selections disappear");
 
                 Volatile.Write(ref available, new[] { wifi });
-                int returnedWifi = WaitForWorker(dir, 22, originalWifi);
+                int returnedWifi = WaitForWorker(dir, "22");
+                Expect(Directory.GetFiles(dir, "*.log").Length == 5,
+                    "Start exactly one process per selection and none for absent interfaces");
                 stop.Set();
                 watcher.Join();
                 Expect(!IsRunning(returnedWifi), "Stopping the watcher must stop the remaining worker");
@@ -255,8 +254,8 @@ internal static class FakeWinws
     private static void Main(string[] args)
     {
         string dir = args.Single(arg => arg.StartsWith("--fixture=")).Substring("--fixture=".Length);
-        var binding = Regex.Match(args[0], @"^--wf-raw-filter=ifIdx=(\d+)$");
-        string index = binding.Success ? binding.Groups[1].Value : "0";
+        var binding = Regex.Match(args[0], @"^--wf-raw-filter=ifIdx=(\d+(?: or ifIdx=\d+)*)$");
+        string index = binding.Success ? binding.Groups[1].Value.Replace(" or ifIdx=", ",") : "0";
         int pid = System.Diagnostics.Process.GetCurrentProcess().Id;
         File.WriteAllLines(Path.Combine(dir, index + "-" + pid + ".log"), args);
         Thread.Sleep(Timeout.Infinite);
