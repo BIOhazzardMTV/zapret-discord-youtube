@@ -128,7 +128,7 @@ function Set-GameServicePath($Service, $Path) {
 function Update-GameService($Root) {
     $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\zapret'
     if (-not (Test-Path -LiteralPath $key)) {
-        Write-Host 'Restart a standalone strategy to apply the changes.'
+        Write-Host 'Game Filter settings saved. Running standalone strategies reload them automatically.'
         return
     }
 

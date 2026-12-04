@@ -18,11 +18,13 @@ internal sealed class Adapter
 {
     [DataMember(IsRequired = true)] public string Name;
     [DataMember(IsRequired = true)] public int Index;
+    [DataMember(EmitDefaultValue = false)] public Guid? Id;
 
-    public Adapter(string name, int index)
+    public Adapter(string name, int index, Guid? id)
     {
         Name = name;
         Index = index;
+        Id = id;
     }
 }
 
@@ -57,10 +59,12 @@ internal sealed class InterfaceSettings : IDisposable
         var adapters = new List<Adapter>();
         foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
         {
+            Guid id;
+            if (!Guid.TryParse(adapter.Id, out id) || id == Guid.Empty) continue;
             var ip = adapter.GetIPProperties();
             int index = adapter.Supports(NetworkInterfaceComponent.IPv4) ? ip.GetIPv4Properties().Index :
                 adapter.Supports(NetworkInterfaceComponent.IPv6) ? ip.GetIPv6Properties().Index : 0;
-            if (index > 0) adapters.Add(new Adapter(adapter.Name, index));
+            if (index > 0) adapters.Add(new Adapter(adapter.Name, index, id));
         }
         return adapters.OrderBy(adapter => adapter.Index).ToArray();
     }
@@ -73,8 +77,11 @@ internal sealed class InterfaceSettings : IDisposable
             {
                 var selected = (Adapter[])json.ReadObject(file);
                 if (selected == null || selected.Any(adapter => adapter == null ||
-                        string.IsNullOrWhiteSpace(adapter.Name) || adapter.Index < 1) ||
-                    selected.Select(adapter => adapter.Name).Distinct(Names).Count() != selected.Length)
+                        string.IsNullOrWhiteSpace(adapter.Name) || adapter.Index < 1 || adapter.Id == Guid.Empty) ||
+                    selected.Where(adapter => adapter.Id.HasValue)
+                        .GroupBy(adapter => adapter.Id).Any(group => group.Count() > 1) ||
+                    selected.Where(adapter => !adapter.Id.HasValue)
+                        .GroupBy(adapter => adapter.Name, Names).Any(group => group.Count() > 1))
                     throw new InvalidDataException("Invalid network interface selection in " + path);
                 return selected;
             }
@@ -120,17 +127,24 @@ internal sealed class InterfaceSettings : IDisposable
             if (selected.Length == 0) return null;
 
             var available = enumerate();
+            var boundIds = new HashSet<Guid?>(selected.Select(adapter => adapter.Id));
             var active = new List<Adapter>();
             bool changed = false;
             foreach (var saved in selected)
             {
-                var matches = available.Where(adapter => Names.Equals(saved.Name, adapter.Name)).ToArray();
+                // Legacy entries only have the original name and index to identify the adapter.
+                var matches = available.Where(adapter => saved.Id.HasValue ? adapter.Id == saved.Id :
+                    adapter.Index == saved.Index && Names.Equals(saved.Name, adapter.Name)).ToArray();
                 if (matches.Length != 1) continue;
                 var current = matches[0];
                 if (available.Count(adapter => adapter.Index == current.Index) != 1) continue;
+                if (!saved.Id.HasValue &&
+                    (available.Count(adapter => adapter.Id == current.Id) != 1 || !boundIds.Add(current.Id))) continue;
                 active.Add(current);
-                if (saved.Index == current.Index) continue;
+                if (saved.Id == current.Id && saved.Index == current.Index && saved.Name == current.Name) continue;
+                saved.Id = current.Id;
                 saved.Index = current.Index;
+                saved.Name = current.Name;
                 changed = true;
             }
             if (changed) Write(selected);
@@ -174,7 +188,7 @@ internal sealed class InterfaceSettings : IDisposable
                 int index;
                 if (!int.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out index)) break;
                 var matches = adapters.Where(adapter => adapter.Index == index).ToArray();
-                if (matches.Length != 1 || adapters.Count(adapter => Names.Equals(adapter.Name, matches[0].Name)) != 1)
+                if (matches.Length != 1 || adapters.Count(adapter => adapter.Id == matches[0].Id) != 1)
                     break;
                 selected.Add(matches[0]);
             }

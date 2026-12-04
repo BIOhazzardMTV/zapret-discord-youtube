@@ -27,8 +27,20 @@ GoogleGstatic         = "https://www.gstatic.com"
 CloudflareWeb         = "https://www.cloudflare.com"
 CloudflareCDN         = "https://cdnjs.cloudflare.com"
 
+### Steam
+SteamStore            = "https://store.steampowered.com"
+SteamCommunity        = "https://steamcommunity.com"
+
+### GitHub
+GitHubWeb             = "https://github.com"
+GitHubAPI             = "https://api.github.com"
+
 ### Public DNS (PING-only)
 CloudflareDNS1111     = "PING:1.1.1.1"
 CloudflareDNS1001     = "PING:1.0.0.1"
 GoogleDNS8888         = "PING:8.8.8.8"
 GoogleDNS8844         = "PING:8.8.4.4"
+YandexDNS778888       = "PING:77.88.8.8"
+YandexDNS778881       = "PING:77.88.8.1"
+Quad9DNS9999          = "PING:9.9.9.9"
+Quad9DNS149112112112  = "PING:149.112.112.112"

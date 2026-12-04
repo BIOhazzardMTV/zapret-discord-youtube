@@ -16,6 +16,9 @@ internal sealed class WinwsLauncher : ServiceBase
 {
     private const string ServiceFlag = "--zapret-service";
     private const string SettingsFlag = "--zapret-interfaces";
+    private const string GameTcp = "ZAPRET_GAME_TCP";
+    private const string GameUdp = "ZAPRET_GAME_UDP";
+    private static readonly Regex GamePorts = new Regex(@"(?<=[=,])(" + GameTcp + "|" + GameUdp + @")(?=[,\s]|$)");
     private static readonly string Bin = AppDomain.CurrentDomain.BaseDirectory;
     private readonly string arguments;
     private readonly bool supportsBinding;
@@ -103,14 +106,43 @@ internal sealed class WinwsLauncher : ServiceBase
     internal static int Watch(InterfaceSettings settings, string engine, string arguments, bool supportsBinding,
         bool service, WaitHandle stopping, Action<string> log)
     {
-        var unrestricted = new[] { new Adapter("", 0) };
+        var unrestricted = new[] { new Adapter("", 0, null) };
         var running = new Dictionary<int, Tuple<Adapter, Process>>();
         var failures = new HashSet<int>();
+        string bin = Path.GetDirectoryName(engine);
+        var fakePaths = new[] { "ACTIVE_DISCORD", "ACTIVE_GAME" }
+            .Where(name => Regex.IsMatch(arguments, @"\b" + name + @"(?:_UDP\.bin)?\b",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+            .Select(name => Path.Combine(bin, name + "_UDP.bin")).ToArray();
+        bool liveGameFilter = !service && GamePorts.IsMatch(arguments);
+        string gameFilterPath = Path.Combine(bin, "..", "utils", "game_filter.enabled");
+        string activeArguments = null;
+        byte[][] activeFakes = null;
+        string refreshError = null;
         string lastError = null;
         try
         {
             while (!stopping.WaitOne(0))
             {
+                bool reload = false;
+                try
+                {
+                    string nextArguments = liveGameFilter ? ApplyGameFilter(arguments, gameFilterPath) : arguments;
+                    var nextFakes = fakePaths.Select(ReadWatchedFile).ToArray();
+                    bool argumentsChanged = activeArguments != nextArguments;
+                    reload = activeArguments != null && (argumentsChanged ||
+                        nextFakes.Where((bytes, index) => !bytes.SequenceEqual(activeFakes[index])).Any());
+                    activeArguments = nextArguments;
+                    activeFakes = nextFakes;
+                    refreshError = null;
+                }
+                catch (Exception error)
+                {
+                    if (!(error is IOException || error is UnauthorizedAccessException)) throw;
+                    if (error.Message != refreshError) log(error.Message);
+                    refreshError = error.Message;
+                }
+
                 Adapter[] selected;
                 try
                 {
@@ -135,8 +167,7 @@ internal sealed class WinwsLauncher : ServiceBase
                     var previous = entry.Value.Item1;
                     var process = entry.Value.Item2;
                     Adapter current;
-                    if (desired.TryGetValue(entry.Key, out current) &&
-                        StringComparer.OrdinalIgnoreCase.Equals(previous.Name, current.Name))
+                    if (!reload && desired.TryGetValue(entry.Key, out current) && previous.Id == current.Id)
                     {
                         if (!process.HasExited)
                         {
@@ -158,13 +189,19 @@ internal sealed class WinwsLauncher : ServiceBase
                     StopProcess(process);
                 }
 
+                if (activeArguments == null)
+                {
+                    stopping.WaitOne(1000);
+                    continue;
+                }
+
                 foreach (var adapter in desired.Values)
                 {
                     if (stopping.WaitOne(0)) break;
                     if (running.ContainsKey(adapter.Index)) continue;
                     string filter = adapter.Index == 0 ? "" : "--wf-raw-filter=ifIdx=" +
                         adapter.Index.ToString(CultureInfo.InvariantCulture) + " ";
-                    var process = StartEngine(engine, filter + arguments, service);
+                    var process = StartEngine(engine, filter + activeArguments, service);
                     running.Add(adapter.Index, Tuple.Create(adapter, process));
                     if (adapter.Index != 0 && !failures.Contains(adapter.Index))
                         log(string.Format("Started winws for {0} ({1}).", adapter.Name, adapter.Index));
@@ -177,6 +214,59 @@ internal sealed class WinwsLauncher : ServiceBase
         {
             foreach (var worker in running.Values) StopProcess(worker.Item2);
         }
+    }
+
+    private static byte[] ReadWatchedFile(string path)
+    {
+        try
+        {
+            using (var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var contents = new MemoryStream())
+            {
+                stream.CopyTo(contents);
+                return contents.ToArray();
+            }
+        }
+        catch (FileNotFoundException) { return new byte[0]; }
+        catch (DirectoryNotFoundException) { return new byte[0]; }
+    }
+
+    private static string ApplyGameFilter(string arguments, string path)
+    {
+        string mode = "disabled", tcp = "", udp = "";
+        using (var reader = new StringReader(Encoding.UTF8.GetString(ReadWatchedFile(path)).TrimStart('\uFEFF')))
+        {
+            string line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                var entry = line.Split(new[] { '=' }, 2);
+                string value = entry.Length == 2 ? entry[1] : "";
+                switch (entry[0].ToLowerInvariant())
+                {
+                    case "mode": if (value.Length > 0) mode = value.ToLowerInvariant(); break;
+                    case "all": mode = "all"; break;
+                    case "tcp": if (value.Length == 0) mode = "tcp"; else tcp = value; break;
+                    case "udp": if (value.Length == 0) mode = "udp"; else udp = value; break;
+                }
+            }
+        }
+        string tcpPorts = mode == "all" || mode == "tcp" ? GamePortRange(tcp) : "12";
+        string udpPorts = mode == "all" || mode == "udp" ? GamePortRange(udp) : "12";
+        return GamePorts.Replace(arguments, match => match.Value == GameTcp ? tcpPorts : udpPorts);
+    }
+
+    private static string GamePortRange(string input)
+    {
+        string range = input.Replace(" ", "");
+        foreach (string item in range.Split(','))
+        {
+            var match = Regex.Match(item, @"\A([1-9][0-9]{0,4})(?:-([1-9][0-9]{0,4}))?\z");
+            if (!match.Success) return "1024-65535";
+            int first = int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
+            int last = match.Groups[2].Success ? int.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture) : first;
+            if (first > last || last > 65535) return "1024-65535";
+        }
+        return range;
     }
 
     private static Process StartEngine(string engine, string arguments, bool service)
@@ -197,7 +287,7 @@ internal sealed class WinwsLauncher : ServiceBase
             catch (InvalidOperationException) { if (!process.HasExited) throw; }
             catch (Win32Exception) { if (!process.HasExited) throw; }
             if (!process.WaitForExit(5000))
-                throw new System.TimeoutException("Could not stop winws before updating the interface binding.");
+                throw new System.TimeoutException("Could not stop winws before applying updated settings.");
         }
     }
 

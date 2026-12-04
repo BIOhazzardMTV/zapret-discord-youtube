@@ -27,6 +27,11 @@ if "%~1"=="check_updates" (
 )
 
 if "%~1"=="load_game_filter" (
+    if "%~2"=="live" (
+        set "GameFilterTCP=ZAPRET_GAME_TCP"
+        set "GameFilterUDP=ZAPRET_GAME_UDP"
+        exit /b 0
+    )
     call :game_switch_status
     exit /b
 )
@@ -1101,7 +1106,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0utils\service-files.ps
 if errorlevel 1 (
     echo Failed to replace the active fake file.
 ) else (
-    echo Active fake file replaced successfully.
+    echo Active fake file replaced. Running strategies reload it automatically.
     for /l %%N in (1,1,!fake_count!) do if "%%N"=="!fake_number!" (
         if "!fake_type!"=="1" set "current_discord_fake=!fake_name%%N!"
         if "!fake_type!"=="2" set "current_game_fake=!fake_name%%N!"
